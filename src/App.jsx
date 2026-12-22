@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import { useState, useRef, useMemo, useEffect, useCallback, memo } from 'react'
 import JSZip from 'jszip'
 import * as XLSX from 'xlsx'
@@ -1813,7 +1814,65 @@ function NumCell({ g, upd, field, prefix, suffix, format = true, compact = false
    COMPONENTE: FILA DE LA TABLA
 ═══════════════════════════════════════════════════ */
 
-const GastoRow = memo(function GastoRow({ g, update, remove, openPDF, tiposList, isSpecial }) {
+/* ═══════════════════════════════════════════════════
+   VISOR LATERAL DE PDF / IMAGEN
+   Muestra la factura (o la imagen del ticket) en un panel a la derecha, sin
+   sacar al usuario a otra pestaña. Esc lo cierra.
+═══════════════════════════════════════════════════ */
+function DocViewer({ doc, onClose }) {
+  useEffect(() => {
+    const onKey = e => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [onClose])
+
+  const abrirEnPestana = () => {
+    if (doc.tipo === 'pdf') { window.open(doc.url, '_blank'); return }
+    const w = window.open('', '_blank')
+    if (!w) return
+    const img = w.document.createElement('img')
+    img.src = doc.url
+    img.style.cssText = 'max-width:100%;max-height:100vh;object-fit:contain'
+    w.document.body.style.cssText = 'margin:0;background:#0a0a0a;display:flex;align-items:center;justify-content:center;min-height:100vh'
+    w.document.body.appendChild(img)
+  }
+
+  return createPortal(
+    <motion.aside
+      className="dv-panel"
+      role="dialog"
+      aria-label={`Documento: ${doc.nombre}`}
+      initial={{ x: 40, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      exit={{ x: 40, opacity: 0 }}
+      transition={{ duration: 0.18, ease: 'easeOut' }}
+    >
+      <header className="dv-head">
+        <FileText size={15} className="dv-icon" />
+        <span className="dv-title" title={doc.nombre}>{doc.nombre}</span>
+        <button className="dv-btn" onClick={abrirEnPestana} title="Abrir en una pestaña nueva">
+          <ArrowRight size={14} style={{ transform: 'rotate(-45deg)' }} /> Pestaña nueva
+        </button>
+        <button className="dv-btn dv-close" onClick={onClose} title="Cerrar (Esc)" aria-label="Cerrar visor">
+          <X size={16} />
+        </button>
+      </header>
+      <div className="dv-body">
+        {doc.tipo === 'pdf'
+          ? <iframe className="dv-frame" src={`${doc.url}#view=FitH&navpanes=0`} title={doc.nombre} />
+          : <img className="dv-img" src={doc.url} alt={doc.nombre} />}
+      </div>
+    </motion.aside>,
+    document.body
+  )
+}
+
+const GastoRow = memo(function GastoRow({ g, update, remove, openPDF, openImagen, tiposList, isSpecial }) {
   // Callbacks bound to this row's id. useCallback keeps their identity stable
   // across the parent's re-renders (update/remove are themselves stable), so
   // React.memo above can skip re-rendering every OTHER row on each keystroke —
@@ -1869,7 +1928,7 @@ const GastoRow = memo(function GastoRow({ g, update, remove, openPDF, tiposList,
             className={`pill ${g.tienePDF ? 'pill-green' : 'pill-muted'}`}
             onClick={g.tienePDF ? () => openPDF(g.pdfFile) : undefined}
             disabled={!g.tienePDF}
-            title={g.tienePDF ? 'Clic para abrir el PDF' : 'Sin PDF'}
+            title={g.tienePDF ? 'Clic para ver el PDF' : 'Sin PDF'}
           >
             PDF
           </button>
@@ -1880,24 +1939,7 @@ const GastoRow = memo(function GastoRow({ g, update, remove, openPDF, tiposList,
               title="Ver imagen original"
               onClick={(e) => {
                 e.stopPropagation()
-                const w = window.open('', '_blank')
-                if (w) {
-                  w.document.write(`
-                    <html>
-                      <head>
-                        <title>${g.proveedor || 'Imagen'}</title>
-                        <style>
-                          body { margin: 0; background: #0a0a0a; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-                          img { max-width: 100%; max-height: 100vh; object-fit: contain; }
-                        </style>
-                      </head>
-                      <body>
-                        <img src="${g.imageDataURL}" alt="${g.proveedor || ''}" />
-                      </body>
-                    </html>
-                  `)
-                  w.document.close()
-                }
+                openImagen(g.imageDataURL, g.proveedor || 'Imagen del ticket')
               }}
             >
               IMG
@@ -6862,20 +6904,17 @@ export default function App() {
     }
   }
 
-  // ── Abrir PDF en nueva pestaña ──
-  // Estable (deps vacías, usa setModal directo) para preservar la memoización
-  // de GastoRow — así abrir un PDF no fuerza el re-render de toda la tabla.
+  // ── Visor lateral de PDF / imagen ──
+  // Estables (deps vacías, solo setVisor) para preservar la memoización de
+  // GastoRow — así abrir un documento no fuerza el re-render de la tabla.
+  // El object URL se revoca al cerrar el visor o al cambiar de documento.
+  const [visor, setVisor] = useState(null)   // { url, nombre, tipo: 'pdf'|'img', revocar }
+  useEffect(() => () => { if (visor?.revocar) URL.revokeObjectURL(visor.url) }, [visor])
+  const cerrarVisor = useCallback(() => setVisor(null), [])
   const openPDF = useCallback(pdfFile => {
     if (!pdfFile) return
     try {
-      const url = URL.createObjectURL(pdfFile)
-      const win = window.open(url, '_blank')
-      if (!win) setModal({
-        type: 'warning',
-        title: 'No se pudo abrir el PDF',
-        subtitle: 'Verifica que el navegador permita ventanas emergentes para este sitio.',
-        primaryLabel: 'Entendido',
-      })
+      setVisor({ url: URL.createObjectURL(pdfFile), nombre: pdfFile.name || 'Factura.pdf', tipo: 'pdf', revocar: true })
     } catch (err) {
       setModal({
         type: 'error',
@@ -6884,6 +6923,9 @@ export default function App() {
         primaryLabel: 'Entendido',
       })
     }
+  }, [])
+  const openImagen = useCallback((dataURL, nombre) => {
+    if (dataURL) setVisor({ url: dataURL, nombre: nombre || 'Imagen', tipo: 'img', revocar: false })
   }, [])
 
   /* ── RENDER ── */
@@ -6904,7 +6946,7 @@ export default function App() {
           <img src="/logo.png" alt="SMTO" style={{ height: '54px', width: 'auto', objectFit: 'contain' }} />
         </div>
         <div className="header-info">
-          <h1 className="header-title">Reporte de Gastos SMTO<span className="version-badge">v9.15</span></h1>
+          <h1 className="header-title">Reporte de Gastos SMTO<span className="version-badge">v9.16</span></h1>
           <div className="header-sub">
             <span className="sub-folder">
               <svg width="13" height="11" viewBox="0 0 13 11" fill="currentColor" style={{marginRight:4,verticalAlign:'middle'}}><path d="M1 2.5A1.5 1.5 0 012.5 1H5l1.5 1.5H11A1.5 1.5 0 0112.5 4V9A1.5 1.5 0 0111 10.5H2A1.5 1.5 0 01.5 9V2.5z" fill="currentColor"/></svg>
@@ -7321,6 +7363,7 @@ export default function App() {
                   update={update}
                   remove={removeGasto}
                   openPDF={openPDF}
+                  openImagen={openImagen}
                   tiposList={tiposList}
                   isSpecial={esColaboradorEspecial}
                 />
@@ -8179,6 +8222,10 @@ export default function App() {
       {/* ─── RECORRIDO GUIADO "Cómo utilizar" ─── */}
       <GuideTour step={tourStep} setStep={setTourStep} />
       <ClaraGuideModal open={showClaraGuide} onClose={() => setShowClaraGuide(false)} />
+
+      <AnimatePresence>
+        {visor && <DocViewer key={visor.url} doc={visor} onClose={cerrarVisor} />}
+      </AnimatePresence>
 
       {/* ─── INLINE TOAST ─── */}
       <AnimatePresence>
