@@ -1127,22 +1127,32 @@ export function parseCuentasPorCobrar(arrayBufferOrWb) {
   const ws = wb.Sheets[nombre]
   if (!ws || !ws['!ref']) return { index: new Map(), total: 0 }
   const filas = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null })
-  const h = filas.findIndex(r => /^invoice$/i.test(String(r?.[0] || '').trim()) && r.some(x => /^customer$/i.test(String(x || '').trim())))
+  // Las columnas se ubican por su encabezado, no por posición: en el archivo
+  // de diciembre de 2026 "Nat" pasó a la columna A e "Invoice" a la B.
+  const esEnc = (r, re) => Array.isArray(r) && r.some(x => re.test(String(x || '').trim()))
+  const h = filas.findIndex(r => esEnc(r, /^invoice$/i) && esEnc(r, /^customer$/i))
   if (h < 0) return { index: new Map(), total: 0 }
   const col = (re) => filas[h].findIndex(x => re.test(String(x || '').trim()))
+  const cPC = col(/^payment complement$/i)
+  const cNota = cPC >= 0 ? cPC + 1 : 17   // nota libre: la columna después de Payment Complement
   const C = {
-    inv: 0, po: col(/^PO$/i), cliente: col(/^customer$/i), rfc: col(/^RFC$/i), nat: col(/^nat$/i),
+    inv: col(/^invoice$/i), po: col(/^PO$/i), cliente: col(/^customer$/i), rfc: col(/^RFC$/i), nat: col(/^nat$/i),
     tipo: col(/^type$/i), desc: col(/^desc/i), importe: col(/^invoice amount$/i), iva: col(/^tax$/i),
     total: col(/^invoice total$/i), fecha: col(/^invoice date$/i), pago: col(/^pay date$/i),
     status: col(/^status$/i), moneda: col(/^currency$/i),
   }
   const index = new Map()
   let total = 0
+  let prev = { nat: '', num: NaN }
   for (let i = h + 1; i < filas.length; i++) {
     const r = filas[i] || []
     const inv = r[C.inv]
     if (inv == null || r[C.cliente] == null) continue   // separadores de año / "Nacionales"
-    const nat = String(r[C.nat] || '').trim().toUpperCase()
+    let nat = String(r[C.nat] || '').trim().toUpperCase()
+    // Renglón capturado sin serie: si su número es el consecutivo del renglón
+    // anterior, es de la misma serie (N0640 → 641 es N0641).
+    if (!nat && typeof inv === 'number' && prev.nat && inv === prev.num + 1) nat = prev.nat
+    if (typeof inv === 'number') prev = { nat, num: inv }
     const clave = typeof inv === 'number' ? `${nat}${inv}` : claveFactura(inv)
     if (!clave) continue
     const iso = (d) => d instanceof Date && !isNaN(d) ? d.toISOString().slice(0, 10) : ''
@@ -1152,7 +1162,7 @@ export function parseCuentasPorCobrar(arrayBufferOrWb) {
       rfc: String(r[C.rfc] || '').trim(), tipoCxC: String(r[C.tipo] || '').trim(), desc: String(r[C.desc] || '').trim(),
       importe: Number(r[C.importe]) || 0, iva: Number(r[C.iva]) || 0, total: Number(r[C.total]) || 0,
       fecha: iso(r[C.fecha]), pago: iso(r[C.pago]), status: String(r[C.status] || '').trim(),
-      moneda: String(r[C.moneda] || '').trim().toUpperCase(), nota: String(r[17] ?? '').trim(), orden: i,
+      moneda: String(r[C.moneda] || '').trim().toUpperCase(), nota: String(r[cNota] ?? '').trim(), orden: i,
     }
     if (!index.has(clave)) index.set(clave, [])
     index.get(clave).push(fila)
